@@ -1,0 +1,733 @@
+//@version=6
+// Copyright 2026 Djthorn
+// SPDX-License-Identifier: Apache-2.0   (full text in the LICENSE file)
+//
+// CREDIT: The Strat, including its 1 / 2 / 3 candle numbering, combos and
+// timeframe continuity, was created by Rob Smith. This script is an independent
+// implementation. It is not affiliated with or endorsed by Rob Smith, The Strat
+// or TradingView.
+//
+// For education only. Not financial advice. Trading can lose money, including
+// your entire investment. Provided "as is", without warranty of any kind.
+// =============================================================================
+// STRAT TOOLKIT v2.1  -  SPY, QQQ and IWM (works on any symbol)
+//
+// HOW TO READ THE CHART
+//   Under each candle    1 = inside   2U / 2D = broke one side   3 = broke both
+//                        2U✕ / 2D✕ = a failed 2 (broke out, closed back in)
+//   Combo labels         ▲ long / ▼ short, placed when a combo goes in force
+//                        ✓  higher timeframes agree
+//                        ⚠  caution: the timeframe above is an inside bar (chop)
+//                        Solid = latest combo, faded = older, see-through =
+//                        the candle is still forming and can still change
+//   Trade plan           Blue line = entry, red zone = risk to the stop,
+//                        green zone = reward to target 1. Shows the result
+//                        (T1 hit / stopped) once price gets there.
+//   Dashed lines         The next trigger levels: a break of these puts the
+//                        named combo in force.
+//   Boxes                Fair value gaps, graded by the third candle.
+//   Top right            Dashboard: Strat number and direction per timeframe.
+//
+// LIVE BEHAVIOUR
+//   Everything updates with every price change of the forming candle. Things
+//   drawn on that candle are see-through or dashed until it closes, because a
+//   2U can still become a 3 before the close. Closed candles never change.
+//
+// ALERTS (fire the moment price breaks a trigger, not at the candle close)
+//   Alert button > Condition: this indicator > "Any alert() function call".
+//   Pick what you want alerted in the indicator settings, group 6.
+//
+// SPEED (v2.1): the script calculates only the last 1500 candles
+//   (calc_bars_count in the indicator() line below; lower it for an even
+//   faster load), draws combos and gaps only on the last 500 (setting 7),
+//   and pulls just the last few candles for the dashboard. To check the
+//   speed: Pine Editor > More > Profiler mode, then read the total at the top.
+//
+// SOURCES: [S] The Strat e-book  [B] The Candlestick Trading Bible
+//          [FVG] fair value gap notes  [IMG] Candle Basics / Failed Directional
+// Lines marked ASSUMPTION are readings the material does not spell out.
+// =============================================================================
+indicator("Strat Toolkit v2", shorttitle = "Strat v2", overlay = true, max_labels_count = 500, max_boxes_count = 200, max_lines_count = 100, calc_bars_count = 1500)
+
+// -----------------------------------------------------------------------------
+// INPUTS
+// -----------------------------------------------------------------------------
+string G_BARS = "1. Strat bars"
+bool showNums = input.bool(true, "Number every candle (1, 2U, 2D, 3)", group = G_BARS)
+bool showFailed = input.bool(true, "Mark failed 2s (2U✕ / 2D✕)", group = G_BARS, tooltip = "A 2U that closes back below the previous high, or a 2D that closes back above the previous low.")
+bool tintBars = input.bool(false, "Tint inside (1) and outside (3) candles", group = G_BARS, tooltip = "Off by default: the numbers already show this, and the tint hides the candle's own up/down colour.")
+
+string G_COMBO = "2. Combos and trade plan"
+bool showCombos = input.bool(true, "Label combos when they go in force", group = G_COMBO)
+int keepCombos = input.int(60, "Keep labels for the last N combos", minval = 5, maxval = 400, group = G_COMBO)
+bool show22Cont = input.bool(false, "Include 2-2 continuations", group = G_COMBO, tooltip = "The e-book treats these as a reason to stay in a trade rather than an entry, so they are off by default.")
+bool onlyAligned = input.bool(false, "Hide combos that fail the continuity check", group = G_COMBO)
+bool showPlan = input.bool(true, "Show entry, stop and targets for the latest combo", group = G_COMBO)
+bool showNext = input.bool(true, "Show the next trigger levels", group = G_COMBO)
+int tgtLook = input.int(50, "Bars to search back for targets", minval = 5, maxval = 150, group = G_COMBO)
+float minT1R = input.float(0.0, "Skip targets closer than (x risk)", minval = 0.0, step = 0.25, group = G_COMBO, tooltip = "0 = use the nearest earlier high or low, as the e-book does. 0.5 skips any target less than half the risk away, so target 1 is never just a few cents past the entry.")
+float minRR = input.float(2.0, "Flag reward-to-risk below", minval = 0.0, step = 0.5, group = G_COMBO, tooltip = "The Candlestick Bible asks for at least 2:1. Setups below this are flagged, not hidden.")
+
+string G_TF = "3. Timeframe continuity and dashboard"
+string tf1 = input.timeframe("60", "Check 1 (the timeframe above your chart)", group = G_TF)
+string tf2 = input.timeframe("D", "Check 2", group = G_TF)
+string tf3 = input.timeframe("W", "Shown on the dashboard only", group = G_TF)
+bool showDash = input.bool(true, "Show dashboard", group = G_TF)
+string dashPos = input.string("Top right", "Dashboard position", options = ["Top right", "Bottom right", "Top left"], group = G_TF)
+string symA = input.symbol("AMEX:SPY", "Dashboard symbol 1", group = G_TF)
+string symB = input.symbol("NASDAQ:QQQ", "Dashboard symbol 2", group = G_TF)
+string symC = input.symbol("AMEX:IWM", "Dashboard symbol 3", group = G_TF)
+
+string G_FVG = "4. Fair value gaps"
+bool showFvg = input.bool(true, "Show fair value gaps", group = G_FVG)
+float noWick = input.float(0.10, "Break away: largest wick allowed (share of candle range)", minval = 0.0, maxval = 0.5, step = 0.01, group = G_FVG, tooltip = "ASSUMPTION: the notes say 'no wick'. Real candles nearly always have a small one, so this sets how small still counts.")
+float fvgMinAtr = input.float(0.0, "Ignore gaps smaller than (x ATR 14)", minval = 0.0, step = 0.05, group = G_FVG, tooltip = "0 keeps every gap. Raise it to cut clutter on fast charts.")
+int fvgMax = input.int(8, "Most open gaps to keep", minval = 1, maxval = 100, group = G_FVG)
+int fvgExtend = input.int(5, "Extend open gaps to the right (bars)", minval = 1, maxval = 50, group = G_FVG)
+bool fvgDeleteFilled = input.bool(true, "Remove a gap once price trades all the way through it", group = G_FVG)
+
+string G_CP = "5. Moving averages and candle patterns"
+bool showMA = input.bool(true, "Show 8 / 21 / 200 simple moving averages", group = G_CP)
+bool showCandles = input.bool(true, "Mark pin bars, engulfing bars, inside-bar false breakouts", group = G_CP)
+bool cpHtfOnly = input.bool(true, "Patterns only on 1-hour charts and above", group = G_CP, tooltip = "The Candlestick Bible warns that these patterns give false signals on small timeframes.")
+bool cpWithTrend = input.bool(true, "Patterns only with the trend (bullish above the 200 SMA, bearish below)", group = G_CP)
+float pinMult = input.float(2.0, "Pin bar: tail at least this many times the body", minval = 1.0, step = 0.5, group = G_CP)
+float pinShare = input.float(0.6, "Pin bar: tail at least this share of the candle range", minval = 0.3, maxval = 0.95, step = 0.05, group = G_CP)
+
+string G_ALERT = "6. Alerts (use 'Any alert() function call')"
+string alertCombo = input.string("When timeframes agree", "Alert when a combo goes in force", options = ["When timeframes agree", "Every combo", "Off"], group = G_ALERT, tooltip = "Fires once, the moment price breaks the trigger, while the candle is still forming.")
+bool alertPlan = input.bool(true, "Alert when the latest plan hits target 1 or its stop", group = G_ALERT)
+bool alertFvg = input.bool(false, "Alert on new fair value gaps (at candle close)", group = G_ALERT)
+bool alertJson = input.bool(false, "Format alerts for a Discord webhook", group = G_ALERT, tooltip = "Sends {\"content\": \"...\"} so a TradingView webhook can post straight into a Discord channel. Webhooks need a paid TradingView plan and 2-factor sign-in.")
+
+string G_LOOK = "7. Look"
+bool showKey = input.bool(true, "Show the reading key (bottom left)", group = G_LOOK)
+string txtSize = input.string("Small", "Label size", options = ["Tiny", "Small", "Normal"], group = G_LOOK)
+int histBars = input.int(500, "Draw combos and gaps on the last N candles", minval = 50, maxval = 1500, group = G_LOOK, tooltip = "Fewer candles = faster loading. Bar numbers still show on every calculated candle.")
+
+// -----------------------------------------------------------------------------
+// COLOURS: picked for both the light and the dark chart theme, and checked
+// for colour-blind separation (teal vs red) and contrast. Direction always
+// comes with ▲ / ▼ or U / D, so colour is never the only signal.
+// -----------------------------------------------------------------------------
+var bool isDark = color.r(chart.bg_color) * 0.299 + color.g(chart.bg_color) * 0.587 + color.b(chart.bg_color) * 0.114 < 128
+var color C_UP = isDark ? #22ab94 : #089981
+var color C_DN = isDark ? #f7525f : #f23645
+var color C_PLAN = isDark ? #5b8cff : #2962ff
+var color C_WARN = isDark ? #f0a830 : #b26a00
+var color C_INK = chart.fg_color
+var color C_MUTE = isDark ? #a3a6af : #6a6d78
+var color C_FAINT = isDark ? #787b86 : #80838d
+var color C_MA8 = isDark ? #5c77a8 : #6b8bd1
+var color C_MA21 = isDark ? #8aa6e0 : #4a6fc0
+var color C_MA200 = isDark ? #c4d3f5 : #2b3e7a
+var string SZ = txtSize == "Tiny" ? size.tiny : txtSize == "Normal" ? size.normal : size.small
+
+// The candle that is still forming (only ever true on the live candle).
+bool live = not barstate.isconfirmed
+// Heavy work (labels, gaps, targets) only runs on recent candles.
+bool recent = bar_index > last_bar_index - histBars
+// History kept for the target search only (high[i] / low[i] up to 150 back).
+max_bars_back(high, 160)
+max_bars_back(low, 160)
+
+// -----------------------------------------------------------------------------
+// 1. STRAT BAR TYPES   [S] p.10, [IMG] Candle Basics
+//    Candle colour is ignored. Equal highs or lows count as "not broken".
+// -----------------------------------------------------------------------------
+bool isIn = high <= high[1] and low >= low[1]
+bool isOut = high > high[1] and low < low[1]
+bool is2U = high > high[1] and low >= low[1]
+bool is2D = low < low[1] and high <= high[1]
+int bt = isOut ? 3 : is2U ? 2 : is2D ? -2 : 1
+
+// Failed directional   [IMG] Failed Directional
+bool failed2U = is2U and close < high[1]
+bool failed2D = is2D and close > low[1]
+
+// Which side broke first on the live candle (needed to read a 1-3 correctly).
+// varip keeps its value between price updates of the same candle.
+varip int fbBar = -1
+varip int firstBreak = 0
+if barstate.isrealtime
+    if bar_index != fbBar
+        fbBar := bar_index
+        firstBreak := 0
+    if firstBreak == 0
+        bool brokeHi = high > high[1]
+        bool brokeLo = low < low[1]
+        firstBreak := brokeHi and not brokeLo ? 1 : brokeLo and not brokeHi ? -1 : 0
+// ASSUMPTION for 1-3 on past candles (the order of breaks is not stored):
+// a 3 that closed above its open is read as bullish.
+bool bull3 = firstBreak == -1 ? true : firstBreak == 1 ? false : close > open
+
+// -----------------------------------------------------------------------------
+// 2. TIMEFRAME CONTINUITY   [S] p.33, 42, 47
+//    ASSUMPTION: a timeframe is "up" when price is above that candle's open
+//    and "down" when below. The e-book only says the higher timeframes must
+//    "follow the same trend". Built so past candles do not repaint.
+// -----------------------------------------------------------------------------
+f_tf(simple string tf) =>
+    [o, ph, pl] = request.security(syminfo.tickerid, tf, [open, high[1], low[1]], lookahead = barmerge.lookahead_on, calc_bars_count = 500)
+    var float rh = na
+    var float rl = na
+    if timeframe.change(tf)
+        rh := high
+        rl := low
+    else
+        rh := math.max(nz(rh, high), high)
+        rl := math.min(nz(rl, low), low)
+    bool valid = timeframe.in_seconds(tf) > timeframe.in_seconds() and not na(ph)
+    int dirTf = close > o ? 1 : close < o ? -1 : 0
+    int typeTf = rh > ph and rl < pl ? 3 : rh > ph ? 2 : rl < pl ? -2 : 1
+    [dirTf, typeTf, valid]
+
+[hd1, ht1, hv1] = f_tf(tf1)
+[hd2, ht2, hv2] = f_tf(tf2)
+
+bool contNA = not hv1 and not hv2
+bool upOK = not contNA and (not hv1 or hd1 == 1) and (not hv2 or hd2 == 1)
+bool dnOK = not contNA and (not hv1 or hd1 == -1) and (not hv2 or hd2 == -1)
+// [S] p.33: do not enter while the timeframe above is an inside bar (chop).
+bool aboveInside = hv1 ? ht1 == 1 : hv2 ? ht2 == 1 : false
+
+f_tfName(string tf) =>
+    float n = str.tonumber(tf)
+    na(n) ? tf : n % 60 == 0 ? str.tostring(n / 60) + "H" : tf + "m"
+
+// One request per symbol and timeframe, returning everything the dashboard
+// and the market check need. lookahead_on is safe here: only the open (fixed
+// when a candle starts) is used on past candles; the rest is read on the last
+// candle only. n = how many of that timeframe's candles to calculate.
+f_snap(simple string sym, simple string tf, simple int n) =>
+    [o, h, l, c, ph, pl] = request.security(sym, tf, [open, high, low, close, high[1], low[1]], lookahead = barmerge.lookahead_on, calc_bars_count = n)
+    int dirS = c > o ? 1 : c < o ? -1 : 0
+    int typeS = h > ph and l < pl ? 3 : h > ph ? 2 : l < pl ? -2 : 1
+    [dirS, typeS, o, c]
+
+
+// -----------------------------------------------------------------------------
+// 3. COMBOS   [S] p.14-31
+//    t2, t1, t = types of the bar two back, one back, and the current bar.
+//    Returns [name, direction (1 long, -1 short, 0 none), is a 2-2 continuation].
+// -----------------------------------------------------------------------------
+f_combo(int t2, int t1, int t, bool t2Bull, bool b3) =>
+    string name = ""
+    int dir = 0
+    bool cont22 = false
+    if t1 == 1 and t == 3
+        // 1-3: one side of the inside bar broke, failed, and the other side went.
+        name := "1-3 Rev"
+        dir := b3 ? 1 : -1
+    else if t == 2 or t == -2
+        dir := t == 2 ? 1 : -1
+        if t1 == 1
+            if t2 == 2 or t2 == -2
+                name := t2 == t ? "2-1-2 Cont" : "2-1-2 Rev"
+            else if t2 == 3
+                // ASSUMPTION: a "3 up" is an outside bar that closed above its open.
+                name := (t2Bull == (t == 2)) ? "3-1-2 Cont" : "3-1-2 Rev"
+        else if t1 == -t
+            name := t2 == 3 ? "3-2-2 Rev" : t2 == 1 ? "1-2-2 Rev" : "2-2 Rev"
+        else if t1 == t
+            cont22 := true
+            name := "2-2 Cont"
+        if name == ""
+            dir := 0
+    [name, dir, cont22]
+
+// Targets   [S] p.35: previous candles are targets, then the candle before that.
+// Target 1 is the "magnitude" level on the Candle Basics page. minDist pushes
+// target 1 at least that far past the entry (0 = off).
+f_targets(int dir, float entry, int lookback, float minDist) =>
+    float tgtA = na
+    float tgtB = na
+    for i = 2 to lookback
+        float lvl = dir == 1 ? high[i] : low[i]
+        if na(lvl)
+            break
+        float ref = na(tgtA) ? (dir == 1 ? entry + minDist : entry - minDist) : tgtA
+        bool beyond = dir == 1 ? lvl > ref : lvl < ref
+        if beyond
+            if na(tgtA)
+                tgtA := lvl
+            else
+                tgtB := lvl
+        if not na(tgtB)
+            break
+    [tgtA, tgtB]
+
+float atr = ta.atr(14)
+f_px(float v) =>
+    na(v) ? "n/a" : str.tostring(v, format.mintick)
+
+[cName, cDir, cIsCont22] = f_combo(bt[2], bt[1], bt, close[2] > open[2], bull3)
+bool cShown = cDir != 0 and (show22Cont or not cIsCont22)
+bool cAligned = ((cDir == 1 and upOK) or (cDir == -1 and dnOK)) and not aboveInside
+bool sig = cShown and (not onlyAligned or cAligned)
+bool cCaution = aboveInside
+string cMark = cAligned ? " ✓" : cCaution ? " ⚠" : ""
+
+// -----------------------------------------------------------------------------
+// 4. CANDLESTICK CONFLUENCE   [B]   (supporting evidence only, never a trigger)
+// -----------------------------------------------------------------------------
+float sma8 = ta.sma(close, 8)
+float sma21 = ta.sma(close, 21)
+float sma200 = ta.sma(close, 200)
+
+bool cpOn = showCandles and (not cpHtfOnly or timeframe.in_seconds() >= 3600)
+bool trendUp = not cpWithTrend or close > sma200
+bool trendDn = not cpWithTrend or close < sma200
+float body = math.abs(close - open)
+float upperWick = high - math.max(open, close)
+float lowerWick = math.min(open, close) - low
+float barRange = high - low
+// Pin bar (hammer / shooting star)   [B] p.34-37, 81
+bool bullPin = cpOn and trendUp and barRange > 0 and lowerWick >= pinMult * body and lowerWick >= pinShare * barRange
+bool bearPin = cpOn and trendDn and barRange > 0 and upperWick >= pinMult * body and upperWick >= pinShare * barRange
+// Engulfing   [B] p.16, 111: opposite colour, body covers the previous body
+bool bullEng = cpOn and trendUp and close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bool bearEng = cpOn and trendDn and close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+// Inside-bar false breakout   [B] p.148: an inside bar followed by a failed 2
+bool bullIbf = cpOn and trendUp and isIn[1] and failed2D
+bool bearIbf = cpOn and trendDn and isIn[1] and failed2U
+bool patBull = bullPin or bullEng or bullIbf
+bool patBear = bearPin or bearEng or bearIbf
+string patBullName = bullPin ? "pin bar" : bullEng ? "engulfing" : "inside-bar false break"
+string patBearName = bearPin ? "pin bar" : bearEng ? "engulfing" : "inside-bar false break"
+
+// -----------------------------------------------------------------------------
+// 5. LABELS ON THE CANDLES
+//    Below the candle: the Strat number, or the long combo label (which then
+//    carries the number). Above the candle: candle patterns, or the short combo
+//    label (which then carries the pattern). One text item per side per candle.
+// -----------------------------------------------------------------------------
+bool longHere = showCombos and sig and recent and cDir == 1
+bool shortHere = showCombos and sig and recent and cDir == -1
+bool numOK = showNums and not longHere
+bool f2U = showFailed and failed2U
+bool f2D = showFailed and failed2D
+int fadeNum = live ? 55 : 0
+
+plotchar(numOK and bt == 1, "Strat 1", "", location.belowbar, text = "1", textcolor = color.new(C_MUTE, fadeNum), size = size.tiny, display = display.pane)
+plotchar(numOK and bt == 2 and not f2U, "Strat 2U", "", location.belowbar, text = "2U", textcolor = color.new(C_UP, fadeNum), size = size.tiny, display = display.pane)
+plotchar(numOK and bt == -2 and not f2D, "Strat 2D", "", location.belowbar, text = "2D", textcolor = color.new(C_DN, fadeNum), size = size.tiny, display = display.pane)
+plotchar(numOK and bt == 3, "Strat 3", "", location.belowbar, text = "3", textcolor = color.new(C_INK, fadeNum), size = size.tiny, display = display.pane)
+plotchar(numOK and bt == 2 and f2U, "Failed 2U", "", location.belowbar, text = "2U✕", textcolor = color.new(C_WARN, fadeNum), size = size.tiny, display = display.pane)
+plotchar(numOK and bt == -2 and f2D, "Failed 2D", "", location.belowbar, text = "2D✕", textcolor = color.new(C_WARN, fadeNum), size = size.tiny, display = display.pane)
+
+// Candle patterns: a small triangle above the candle, skipped when a short
+// combo label sits there (the label names the pattern instead).
+bool patOK = not shortHere
+plotshape(patOK and bullPin, "Bullish pin bar", shape.triangleup, location.abovebar, color.new(C_UP, fadeNum), text = "Pin", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+plotshape(patOK and bearPin, "Bearish pin bar", shape.triangledown, location.abovebar, color.new(C_DN, fadeNum), text = "Pin", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+plotshape(patOK and bullEng and not bullPin, "Bullish engulfing", shape.triangleup, location.abovebar, color.new(C_UP, fadeNum), text = "Eng", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+plotshape(patOK and bearEng and not bearPin, "Bearish engulfing", shape.triangledown, location.abovebar, color.new(C_DN, fadeNum), text = "Eng", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+plotshape(patOK and bullIbf and not bullPin and not bullEng, "Bullish inside-bar false breakout", shape.triangleup, location.abovebar, color.new(C_UP, fadeNum), text = "IBF", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+plotshape(patOK and bearIbf and not bearPin and not bearEng, "Bearish inside-bar false breakout", shape.triangledown, location.abovebar, color.new(C_DN, fadeNum), text = "IBF", textcolor = C_MUTE, size = size.tiny, display = display.pane)
+
+barcolor(tintBars ? (bt == 1 ? color.new(C_WARN, 30) : bt == 3 ? color.new(C_PLAN, 30) : na) : na, title = "Inside / outside tint")
+
+// -----------------------------------------------------------------------------
+// 6. TRADE PLAN for the latest combo   [S] p.33-38
+// -----------------------------------------------------------------------------
+var float planEntry = na
+var float planStop = na
+var float planT1 = na
+var float planT2 = na
+var int planBar = na
+var int planDir = 0
+var string planName = ""
+var int planState = 0          // 0 open, 1 target 1 hit, -1 stopped
+var int planEnd = na
+bool planHitNow = false
+
+// Track the open plan: first touch of the stop or target 1 decides.
+// If both are touched inside one candle the stop is assumed first.
+if planState == 0 and not na(planEntry) and bar_index > planBar
+    bool hitStop = planDir == 1 ? low <= planStop : high >= planStop
+    bool hitT1 = not na(planT1) and (planDir == 1 ? high >= planT1 : low <= planT1)
+    if hitStop or hitT1
+        planState := hitStop ? -1 : 1
+        planEnd := bar_index
+        planHitNow := true
+
+float cEntry = na
+float cStop = na
+float cT1 = na
+float cT2 = na
+float cRR = na
+if sig and recent
+    // Entry: break of the previous candle's high or low [S] p.33, or the open on a gap.
+    cEntry := cDir == 1 ? math.max(open, high[1]) : math.min(open, low[1])
+    // Stop: far side of the candle that set the trigger [S] p.37. For a 1-3, this candle's far side.
+    cStop := cDir == 1 ? (bt == 3 ? low : low[1]) : (bt == 3 ? high : high[1])
+    [ta1, ta2] = f_targets(cDir, cEntry, tgtLook, minT1R * math.abs(cEntry - cStop))
+    cT1 := ta1
+    cT2 := ta2
+    cRR := math.abs(cT1 - cEntry) / math.abs(cEntry - cStop)
+    planEntry := cEntry
+    planStop := cStop
+    planT1 := cT1
+    planT2 := cT2
+    planBar := bar_index
+    planDir := cDir
+    planName := cName
+    planState := 0
+    planEnd := na
+
+// -----------------------------------------------------------------------------
+// 7. COMBO LABELS
+//    Brightness = how much to trust it: solid = latest and timeframes agree,
+//    lighter = latest but they do not, see-through = candle still forming,
+//    faded text only = an older combo.
+// -----------------------------------------------------------------------------
+var array<label> comboLabels = array.new<label>()
+var label lastCombo = na
+var int lastComboDir = 0
+
+if sig and showCombos and recent
+    string contTxt = contNA ? "not checked on this chart timeframe" : cAligned ? "higher timeframes agree" : aboveInside ? "the timeframe above is an inside bar (chop risk)" : "higher timeframes do not all agree"
+    string tip = cName + (cDir == 1 ? " (long)" : " (short)") + (live ? "  -  candle still forming, can still change" : "")
+    tip += "\nEntry " + f_px(cEntry) + "\nStop " + f_px(cStop)
+    tip += "\nTarget 1 " + f_px(cT1) + "\nTarget 2 " + f_px(cT2)
+    tip += "\nReward-to-risk to target 1: " + (na(cRR) ? "n/a" : str.tostring(cRR, "#.0")) + (cRR < minRR ? " (below your minimum)" : "")
+    tip += "\nContinuity: " + contTxt
+    string numTxt = bt == 3 ? "3" : bt == 2 ? "2U" : "2D"
+    string txt = ""
+    if cDir == 1
+        txt := numTxt + "\n▲ " + cName + cMark + (patBull ? "\n+ " + patBullName : "")
+    else
+        txt := (patBear ? "+ " + patBearName + "\n" : "") + "▼ " + cName + cMark
+    color dc = cDir == 1 ? C_UP : C_DN
+    int bgT = live ? 82 : cAligned ? 0 : 45
+    color tc = live ? dc : color.white
+    label lb = label.new(bar_index, 0.0, txt, yloc = cDir == 1 ? yloc.belowbar : yloc.abovebar, style = cDir == 1 ? label.style_label_up : label.style_label_down, color = color.new(dc, bgT), textcolor = tc, size = SZ, tooltip = tip)
+    if not live
+        // A new closed combo: the previous one steps back to faded text.
+        if not na(lastCombo)
+            label.set_color(lastCombo, color.new(C_MUTE, 100))
+            label.set_textcolor(lastCombo, color.new(lastComboDir == 1 ? C_UP : C_DN, 35))
+        lastCombo := lb
+        lastComboDir := cDir
+        array.push(comboLabels, lb)
+        if array.size(comboLabels) > keepCombos
+            label.delete(array.shift(comboLabels))
+
+// -----------------------------------------------------------------------------
+// 8. LIVE LEVELS: trade plan zones + next trigger levels
+//    Each object is made once and moved on every update, which is cheaper
+//    than deleting and redrawing. Only the last candle ever touches them.
+// -----------------------------------------------------------------------------
+var box zRisk = box.new(na, na, na, na, border_color = color(na), bgcolor = color(na))
+var box zReward = box.new(na, na, na, na, border_color = color(na), bgcolor = color(na))
+var line lEntry = line.new(na, na, na, na, width = 2)
+var line lStop = line.new(na, na, na, na)
+var line lT1 = line.new(na, na, na, na)
+var line lT2 = line.new(na, na, na, na)
+var line lUp = line.new(na, na, na, na)
+var line lDn = line.new(na, na, na, na)
+var label tEntry = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tStop = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tT1 = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tT2 = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tUp = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tDn = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tMa8 = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tMa21 = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+var label tMa200 = label.new(na, na, "", style = label.style_label_left, color = color(na), size = SZ)
+
+f_line(line l, int x1, float y, int x2, color c, string st) =>
+    line.set_xy1(l, x1, y)
+    line.set_xy2(l, x2, y)
+    line.set_color(l, c)
+    line.set_style(l, st)
+
+f_tag(label lb, int x, float y, string txt, color tc) =>
+    label.set_xy(lb, x, y)
+    label.set_text(lb, txt)
+    label.set_textcolor(lb, tc)
+
+f_zone(box b, int x1, float y1, int x2, float y2, color bg) =>
+    box.set_lefttop(b, x1, math.max(y1, y2))
+    box.set_rightbottom(b, x2, math.min(y1, y2))
+    box.set_bgcolor(b, bg)
+
+f_hideLine(line l) =>
+    line.set_color(l, color(na))
+
+f_hideTag(label lb) =>
+    label.set_text(lb, "")
+
+f_hideBox(box b) =>
+    box.set_bgcolor(b, color(na))
+
+f_fmtR(float r) =>
+    na(r) ? "" : (r >= 0 ? "+" : "") + str.tostring(r, "#.0") + "R"
+
+if barstate.islast
+    if showPlan and not na(planEntry)
+        bool done = planState != 0
+        bool prov = planBar == bar_index and live
+        int x1 = math.max(planBar, bar_index - 450)
+        int x2 = done ? planEnd : bar_index + 8
+        int zoneT = done ? 93 : prov ? 92 : 85
+        string ls = prov ? line.style_dashed : line.style_solid
+        float risk = math.abs(planEntry - planStop)
+        float r1 = risk > 0 and not na(planT1) ? math.abs(planT1 - planEntry) / risk : na
+        float r2 = risk > 0 and not na(planT2) ? math.abs(planT2 - planEntry) / risk : na
+        float near = nz(atr, 0) * 0.25
+        bool t1Near = not na(planT1) and math.abs(planT1 - planEntry) < near
+        f_zone(zRisk, x1, planEntry, x2, planStop, color.new(C_DN, zoneT))
+        f_line(lEntry, x1, planEntry, x2, color.new(C_PLAN, done ? 50 : 0), ls)
+        f_line(lStop, x1, planStop, x2, color.new(C_DN, done ? 60 : 0), ls)
+        string result = planState == 1 ? "  ✓ T1 hit" : planState == -1 ? "  ✕ stopped" : prov ? "  (candle still forming)" : ""
+        string entryTxt = (planDir == 1 ? "▲ " : "▼ ") + planName + "  entry " + f_px(planEntry) + result
+        if t1Near
+            entryTxt += "\nT1 " + f_px(planT1) + " " + f_fmtR(r1) + (r1 < minRR ? " ⚠" : "")
+        f_tag(tEntry, x2, planEntry, entryTxt, C_INK)
+        f_tag(tStop, x2, planStop, "stop " + f_px(planStop) + "  -1R", C_MUTE)
+        if not na(planT1)
+            f_zone(zReward, x1, planEntry, x2, planT1, color.new(C_UP, zoneT))
+            f_line(lT1, x1, planT1, x2, color.new(C_UP, done ? 60 : 0), ls)
+        else
+            f_hideBox(zReward)
+            f_hideLine(lT1)
+        if not na(planT1) and not t1Near
+            bool lowRR = r1 < minRR
+            f_tag(tT1, x2, planT1, "T1 " + f_px(planT1) + "  " + f_fmtR(r1) + (lowRR ? "  ⚠ under " + str.tostring(minRR, "#.#") + "R" : ""), lowRR ? C_WARN : C_MUTE)
+        else
+            f_hideTag(tT1)
+        if not na(planT2) and not done
+            f_line(lT2, x1, planT2, x2, color.new(C_UP, 30), line.style_dotted)
+        else
+            f_hideLine(lT2)
+        if not na(planT2) and not done and math.abs(planT2 - nz(planT1, planEntry)) >= near
+            f_tag(tT2, x2, planT2, "T2 " + f_px(planT2) + "  " + f_fmtR(r2), C_MUTE)
+        else
+            f_hideTag(tT2)
+    else
+        f_hideBox(zRisk)
+        f_hideBox(zReward)
+        f_hideLine(lEntry)
+        f_hideLine(lStop)
+        f_hideLine(lT1)
+        f_hideLine(lT2)
+        f_hideTag(tEntry)
+        f_hideTag(tStop)
+        f_hideTag(tT1)
+        f_hideTag(tT2)
+
+    bool showUp = false
+    bool showDn = false
+    if showNext
+        // Closed last candle: the triggers are its own high and low.
+        // Forming candle: they are the previous candle's high and low.
+        bool closedLast = barstate.isconfirmed
+        int p2 = closedLast ? bt[1] : bt[2]
+        int p1 = closedLast ? bt : bt[1]
+        bool p2Bull = closedLast ? close[1] > open[1] : close[2] > open[2]
+        float upLvl = closedLast ? high : high[1]
+        float dnLvl = closedLast ? low : low[1]
+        bool brokeUp = not closedLast and high > high[1]
+        bool brokeDn = not closedLast and low < low[1]
+        [upName, upDir, upCont] = f_combo(p2, p1, brokeDn ? 3 : 2, p2Bull, brokeDn)
+        [dnName, dnDir, dnCont] = f_combo(p2, p1, brokeUp ? 3 : -2, p2Bull, not brokeUp)
+        int nx1 = closedLast ? bar_index : bar_index - 1
+        int nx2 = bar_index + 3
+        showUp := not brokeUp and upDir == 1 and (show22Cont or not upCont)
+        showDn := not brokeDn and dnDir == -1 and (show22Cont or not dnCont)
+        if showUp
+            f_line(lUp, nx1, upLvl, nx2, color.new(C_UP, 25), line.style_dashed)
+            f_tag(tUp, nx2, upLvl, "▲ " + f_px(upLvl) + "  " + upName, C_MUTE)
+        if showDn
+            f_line(lDn, nx1, dnLvl, nx2, color.new(C_DN, 25), line.style_dashed)
+            f_tag(tDn, nx2, dnLvl, "▼ " + f_px(dnLvl) + "  " + dnName, C_MUTE)
+    if not showUp
+        f_hideLine(lUp)
+        f_hideTag(tUp)
+    if not showDn
+        f_hideLine(lDn)
+        f_hideTag(tDn)
+
+    // Moving average name tags at the right edge.
+    if showMA
+        f_tag(tMa8, bar_index + 1, sma8, "8", C_MA8)
+        f_tag(tMa21, bar_index + 1, sma21, "21", C_MA21)
+        f_tag(tMa200, bar_index + 1, sma200, "200", C_MA200)
+    else
+        f_hideTag(tMa8)
+        f_hideTag(tMa21)
+        f_hideTag(tMa200)
+
+plot(showMA ? sma8 : na, "SMA 8", color = C_MA8, linewidth = 1, display = display.pane + display.data_window)
+plot(showMA ? sma21 : na, "SMA 21", color = C_MA21, linewidth = 1, display = display.pane + display.data_window)
+plot(showMA ? sma200 : na, "SMA 200", color = C_MA200, linewidth = 2, display = display.pane + display.data_window)
+
+// -----------------------------------------------------------------------------
+// 9. FAIR VALUE GAPS   [FVG]
+//    Three candles (c1, c2, c3). Bullish gap: c3's low is above c1's high.
+//    Bearish gap: the mirror image. The third candle grades it (bullish wording):
+//      break away  c3 closes above c2's high with no upper wick
+//      high prob   c3 closes above c2's high but leaves a wick
+//      low prob    c3 takes out c2's high, then closes back at or below it
+//    ASSUMPTION: the notes say the low-probability candle "failed to close
+//    below the second candle". Read here as failing to close ABOVE c2's high.
+//    A gap on the live candle is drawn dashed until that candle closes.
+// -----------------------------------------------------------------------------
+var array<box> fvgBoxes = array.new<box>()
+var array<int> fvgDirs = array.new<int>()
+bool newFvg = false
+
+if showFvg and recent
+    if barstate.isconfirmed and array.size(fvgBoxes) > 0
+        // Extend open gaps; retire the ones price has traded through.
+        for i = array.size(fvgBoxes) - 1 to 0
+            box g = array.get(fvgBoxes, i)
+            int gd = array.get(fvgDirs, i)
+            bool filled = gd == 1 ? low <= box.get_bottom(g) : high >= box.get_top(g)
+            if filled
+                if fvgDeleteFilled
+                    box.delete(g)
+                else
+                    box.set_right(g, bar_index)
+                array.remove(fvgBoxes, i)
+                array.remove(fvgDirs, i)
+            else
+                box.set_right(g, bar_index + fvgExtend)
+
+    bool bullGap = low > high[2]
+    bool bearGap = high < low[2]
+    float gapSize = bullGap ? low - high[2] : bearGap ? low[2] - high : 0.0
+    if (bullGap or bearGap) and gapSize >= fvgMinAtr * nz(atr)
+        float rng = high - low
+        string grade = ""
+        if bullGap
+            float upW = high - math.max(open, close)
+            grade := close > high[1] and upW <= noWick * rng ? "break away" : close > high[1] ? "high prob" : high > high[1] ? "low prob" : ""
+        else
+            float dnW = math.min(open, close) - low
+            grade := close < low[1] and dnW <= noWick * rng ? "break away" : close < low[1] ? "high prob" : low < low[1] ? "low prob" : ""
+        bool strong = grade == "break away" or grade == "high prob"
+        color gc = strong ? (bullGap ? C_UP : C_DN) : C_MUTE
+        int fillT = live ? 92 : grade == "break away" ? 78 : grade == "high prob" ? 84 : 90
+        float gTop = bullGap ? low : low[2]
+        float gBot = bullGap ? high[2] : high
+        string gTxt = "FVG" + (grade == "" ? "" : " · " + grade) + (live ? " (forming)" : "")
+        box nb = box.new(bar_index - 2, gTop, bar_index + fvgExtend, gBot, border_color = color.new(gc, live ? 40 : 70), border_style = live ? line.style_dashed : line.style_solid, bgcolor = color.new(gc, fillT), text = gTxt, text_size = size.tiny, text_color = C_MUTE, text_halign = text.align_right, text_valign = text.align_center)
+        if not live
+            array.push(fvgBoxes, nb)
+            array.push(fvgDirs, bullGap ? 1 : -1)
+            newFvg := true
+            if array.size(fvgBoxes) > fvgMax
+                box.delete(array.shift(fvgBoxes))
+                array.shift(fvgDirs)
+
+// -----------------------------------------------------------------------------
+// 10. DASHBOARD
+//     Each cell: the Strat number of the current candle on that timeframe and
+//     its direction (▲ above that candle's open, ▼ below).
+// -----------------------------------------------------------------------------
+f_short(string sym) =>
+    array<string> parts = str.split(sym, ":")
+    array.get(parts, array.size(parts) - 1)
+
+f_cell(table tbl, int col, int row, int dirV, int typeV) =>
+    string t = (typeV == 3 ? "3" : typeV == 2 ? "2U" : typeV == -2 ? "2D" : "1") + (dirV == 1 ? " ▲" : dirV == -1 ? " ▼" : " ·")
+    color bg = dirV == 1 ? color.new(C_UP, 75) : dirV == -1 ? color.new(C_DN, 75) : color.new(C_MUTE, 88)
+    table.cell(tbl, col, row, t, text_color = C_INK, bgcolor = bg, text_size = SZ)
+
+f_rowName(table tbl, int row, string sym) =>
+    string s = f_short(sym)
+    bool here = s == syminfo.ticker
+    table.cell(tbl, 0, row, (here ? "• " : "") + s, text_color = here ? C_INK : C_MUTE, text_size = SZ, text_halign = text.align_left)
+
+// The dashboard only needs the latest candles: 5 per request.
+[a0d, a0t, a0o, a0c] = f_snap(symA, timeframe.period, 5)
+[a1d, a1t, a1o, a1c] = f_snap(symA, tf1, 5)
+[a2d, a2t, a2o, a2c] = f_snap(symA, tf2, 5)
+[a3d, a3t, a3o, a3c] = f_snap(symA, tf3, 5)
+[b0d, b0t, b0o, b0c] = f_snap(symB, timeframe.period, 5)
+[b1d, b1t, b1o, b1c] = f_snap(symB, tf1, 5)
+[b2d, b2t, b2o, b2c] = f_snap(symB, tf2, 5)
+[b3d, b3t, b3o, b3c] = f_snap(symB, tf3, 5)
+[c0d, c0t, c0o, c0c] = f_snap(symC, timeframe.period, 5)
+[c1d, c1t, c1o, c1c] = f_snap(symC, tf1, 5)
+[c2d, c2t, c2o, c2c] = f_snap(symC, tf2, 5)
+[c3d, c3t, c3o, c3c] = f_snap(symC, tf3, 5)
+
+string dpos = dashPos == "Bottom right" ? position.bottom_right : dashPos == "Top left" ? position.top_left : position.top_right
+var table dash = table.new(dpos, 5, 8, border_width = 2, border_color = color.new(C_MUTE, 100))
+
+if showDash and barstate.islast
+    table.cell(dash, 0, 0, "", text_size = SZ)
+    table.cell(dash, 1, 0, f_tfName(timeframe.period), text_color = C_MUTE, text_size = SZ, tooltip = "This chart's timeframe")
+    table.cell(dash, 2, 0, f_tfName(tf1), text_color = C_MUTE, text_size = SZ, tooltip = "Continuity check 1")
+    table.cell(dash, 3, 0, f_tfName(tf2), text_color = C_MUTE, text_size = SZ, tooltip = "Continuity check 2")
+    table.cell(dash, 4, 0, f_tfName(tf3), text_color = C_MUTE, text_size = SZ, tooltip = "Shown only, not checked")
+    f_rowName(dash, 1, symA)
+    f_cell(dash, 1, 1, a0d, a0t)
+    f_cell(dash, 2, 1, a1d, a1t)
+    f_cell(dash, 3, 1, a2d, a2t)
+    f_cell(dash, 4, 1, a3d, a3t)
+    f_rowName(dash, 2, symB)
+    f_cell(dash, 1, 2, b0d, b0t)
+    f_cell(dash, 2, 2, b1d, b1t)
+    f_cell(dash, 3, 2, b2d, b2t)
+    f_cell(dash, 4, 2, b3d, b3t)
+    f_rowName(dash, 3, symC)
+    f_cell(dash, 1, 3, c0d, c0t)
+    f_cell(dash, 2, 3, c1d, c1t)
+    f_cell(dash, 3, 3, c2d, c2t)
+    f_cell(dash, 4, 3, c3d, c3t)
+    int nextRow = 4
+
+    // Status line for the symbol on this chart: icon + words, never colour alone.
+    string st = ""
+    color sc = C_MUTE
+    if contNA
+        st := "–  " + syminfo.ticker + ": continuity not checked on this timeframe"
+    else if aboveInside
+        st := "⚠  " + f_tfName(hv1 ? tf1 : tf2) + " is an inside bar: wait, chop risk"
+        sc := C_WARN
+    else if upOK
+        st := "✓  " + syminfo.ticker + " timeframes agree: UP"
+        sc := C_UP
+    else if dnOK
+        st := "✓  " + syminfo.ticker + " timeframes agree: DOWN"
+        sc := C_DN
+    else
+        st := "○  " + syminfo.ticker + " timeframes mixed: no clear side"
+    table.cell(dash, 0, nextRow, st, text_color = sc, text_size = SZ, text_halign = text.align_left)
+    table.merge_cells(dash, 0, nextRow, 4, nextRow)
+
+// Reading key, bottom left.
+var table key = table.new(position.bottom_left, 1, 3)
+if showKey and barstate.islast
+    table.cell(key, 0, 0, "Under candles: 1 inside · 2U / 2D one side broken · 3 both sides · ✕ failed 2", text_color = C_MUTE, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(key, 0, 1, "▲▼ combo in force · ✓ timeframes agree · ⚠ caution · see-through = candle still forming", text_color = C_MUTE, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(key, 0, 2, "Blue line entry · red zone risk to stop · green zone reward to target 1 · dashed = next triggers", text_color = C_MUTE, text_size = size.tiny, text_halign = text.align_left)
+
+// -----------------------------------------------------------------------------
+// 11. ALERTS: one alert covers everything.
+//     Alert button > Condition: this indicator > "Any alert() function call".
+// -----------------------------------------------------------------------------
+f_msg(string body) =>
+    alertJson ? "{\"content\": \"" + body + "\"}" : body
+
+var string tfTxt = f_tfName(timeframe.period)
+bool comboAlertOK = cAligned
+bool wantCombo = alertCombo == "Every combo" or (alertCombo == "When timeframes agree" and comboAlertOK)
+if sig and wantCombo and barstate.isrealtime
+    string contWord = contNA ? "continuity n/a" : aboveInside ? "CHOP: timeframe above is inside" : upOK ? "timeframes UP" : dnOK ? "timeframes DOWN" : "timeframes mixed"
+    string m = syminfo.ticker + " " + tfTxt + ": " + (cDir == 1 ? "LONG " : "SHORT ") + cName + " in force | entry " + f_px(cEntry) + " | stop " + f_px(cStop) + " | T1 " + f_px(cT1) + " | R:R " + (na(cRR) ? "n/a" : str.tostring(cRR, "#.0")) + " | " + contWord
+    alert(f_msg(m), alert.freq_once_per_bar)
+if alertPlan and planHitNow and barstate.isrealtime
+    string m2 = syminfo.ticker + " " + tfTxt + ": " + planName + (planState == 1 ? " reached target 1 " + f_px(planT1) : " hit its stop " + f_px(planStop))
+    alert(f_msg(m2), alert.freq_once_per_bar)
+if alertFvg and newFvg and barstate.isrealtime
+    alert(f_msg(syminfo.ticker + " " + tfTxt + ": new fair value gap at the close"), alert.freq_once_per_bar_close)
+
+// Simple alert conditions, for anyone who prefers them ("Once per bar" = live).
+alertcondition(sig and cDir == 1 and comboAlertOK, "Long combo, timeframes agree", "{{ticker}} {{interval}}: long Strat combo in force. Price {{close}}")
+alertcondition(sig and cDir == -1 and comboAlertOK, "Short combo, timeframes agree", "{{ticker}} {{interval}}: short Strat combo in force. Price {{close}}")
