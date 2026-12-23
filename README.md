@@ -73,7 +73,6 @@ For Discord, turn on **Format alerts for a Discord webhook** and enter your webh
 
 ## Known limits
 
-- Version 2.1 has been run in a separate Pine Script runner, but it has not yet been confirmed on TradingView.
 - There is no backtest or strategy version. These are indicators and they do not place orders.
 - Past candles do not record which side broke first. A past 1-3 combo is therefore read from the candle's color, so it may be wrong.
 - If one candle touches both the stop and target 1, the plan is marked as stopped.
